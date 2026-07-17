@@ -1,0 +1,419 @@
+\documentclass[11pt]{article}
+
+\usepackage[margin=2.5cm]{geometry}
+\usepackage{graphicx}
+\usepackage{amsmath}
+\usepackage{booktabs}
+\usepackage{hyperref}
+\usepackage{caption}
+
+\graphicspath{{../figures/}}
+
+\title{Uncertainty Estimation for Deep Learning Perception in Autonomous Vehicles:\\
+A Traffic-Sign Classification Case Study}
+\author{Advanced Artificial Intelligence --- CS5801 \\ Group: CS5801 G007}
+\date{\today}
+
+\begin{document}
+\maketitle
+
+\begin{abstract}
+Autonomous vehicle (AV) perception models must not only predict but also know when
+not to trust their own predictions. We implement and compare three uncertainty
+estimation methods --- a softmax baseline, MC Dropout, and Deep Ensembles --- on the
+German Traffic Sign Recognition Benchmark (GTSRB), a real, safety-critical AV
+perception task, and evaluate them as a rejection mechanism. Using SVHN as an
+out-of-distribution (OOD) set and synthetic image corruptions (Gaussian noise, blur,
+occlusion) to probe aleatoric uncertainty, we find that Deep Ensembles give the best
+accuracy (93.2\%) and OOD detection (AUROC 0.948), while MC Dropout gives the best
+calibration (ECE 0.012) at a fraction of the training cost. All three methods support
+an effective accuracy--rejection trade-off: rejecting the 20\% most uncertain
+predictions raises retained accuracy above 98\% for every method.
+\end{abstract}
+
+\section{Introduction}
+
+Autonomous vehicles (AVs) rely on deep neural networks to perceive their surroundings
+--- detecting pedestrians, vehicles, lane markings and traffic signs from camera
+inputs. Perception is the first stage in the standard sensing--decision--control
+pipeline of an AV, and any error in this stage propagates directly into unsafe
+driving decisions. Because road safety is paramount, a perception model must do more
+than output a single prediction; it must also communicate how confident it is in that
+prediction.
+
+In practice, modern deep networks are known to be poorly calibrated and tend to
+produce overconfident predictions, including in situations they were never trained
+for, such as unusual weather, rare objects, or scenes outside their operational
+design domain. When the model is highly uncertain, the safest behaviour is for it to
+abstain from acting autonomously and defer to a human driver or a more conservative
+fallback --- a paradigm often called machine learning with rejection. This project
+investigates how uncertainty estimation can be added to an AV perception model so
+that the system can recognise when it does not know, and reject or flag
+low-confidence predictions accordingly.
+
+Rather than the KITTI object-detection task originally proposed, we use GTSRB image
+classification as the AV-perception task. Traffic-sign recognition is a real,
+safety-critical AV perception problem, but as a 43-class classification task on
+$32\times32$ images it is computationally tractable on commodity CPU hardware, which
+lets us run a full ensemble study (multiple independently trained models, many
+Monte Carlo forward passes) end to end and evaluate uncertainty and rejection
+cleanly, without the infrastructure needed for object detection or segmentation.
+
+\section{Literature Review}
+
+Uncertainty in deep learning is commonly separated into aleatoric uncertainty
+(irreducible noise in the data, e.g.\ sensor blur or occlusion) and epistemic
+uncertainty (model uncertainty arising from limited or unrepresentative training
+data, which more data could reduce). The following five works frame the state of the
+art relevant to this project.
+
+Araujo et al.\ (2024) provide a comprehensive review of deep-learning uncertainty
+methods for AV perception, covering uncertainty quantification, calibration,
+out-of-distribution detection and active learning, and discussing the metrics used to
+evaluate them. They highlight that reliable deployment in safety-critical driving
+still depends heavily on trustworthy uncertainty estimates, making this a central
+open problem.
+
+Gal and Ghahramani (2016) introduced Monte Carlo (MC) Dropout, showing that a network
+trained with dropout can be interpreted as an approximate Bayesian model. By keeping
+dropout active at test time and performing multiple stochastic forward passes, the
+mean of the samples gives the prediction while their variance (or predictive entropy)
+estimates model uncertainty. This method requires no architectural change and is
+therefore widely used as a practical baseline; it is the primary method evaluated in
+this project.
+
+Lakshminarayanan et al.\ (2017) proposed Deep Ensembles, where several independently
+trained networks are combined and the variance/entropy of their predictions is used
+as an uncertainty measure. Ensembles generally produce better-calibrated uncertainty
+than MC Dropout but are far more expensive to train and run, since $M$ full models
+must be trained instead of one.
+
+Yang et al.\ (2023) applied deep ensembles together with multi-source sensor fusion to
+estimate perception uncertainty in real time, validating their spatial uncertainty
+estimates against ground truth on the KITTI dataset and reporting that uncertainty
+correlated with object distance and occlusion. This demonstrates that uncertainty
+estimation is feasible for live AV perception, not only offline analysis, and directly
+motivates our inclusion of an occlusion corruption in the aleatoric-uncertainty
+experiment.
+
+Franchi et al.\ (2022) addressed the high computational cost of uncertainty methods by
+proposing a scalable deterministic uncertainty method for high-resolution semantic
+segmentation, illustrating the active research direction of producing uncertainty
+estimates fast enough for real-time driving.
+
+\section{Method}
+
+\subsection{Problem statement}
+
+Although deep perception models for autonomous driving achieve strong accuracy on
+benchmark datasets, most production-oriented models output point predictions with
+softmax scores that are systematically overconfident and do not reliably indicate
+when the model is operating outside its training distribution. This project asks: for
+a representative AV perception task, can uncertainty estimation be used to reliably
+reject low-confidence predictions, such that the predictions the model retains are
+substantially more accurate while only a small, acceptable fraction of cases are
+deferred?
+
+\subsection{Perception model}
+
+We use a compact convolutional network, \texttt{SmallCNN}: three
+\texttt{[Conv-ReLU-MaxPool]} blocks (32, 64, 128 channels) reducing a
+$32\times32\times3$ input to a $128\times4\times4$ feature map, followed by a fully
+connected layer (256 units, ReLU), a dropout layer ($p=0.3$), and a final linear
+classifier over the 43 GTSRB classes. The network deliberately contains
+\emph{no batch normalization}, so dropout is the only stochastic component at
+inference time --- a requirement for MC Dropout to be a clean approximation, since
+batch statistics computed over a mini-batch would otherwise inject their own
+uncertainty into the predictive distribution.
+
+\subsection{Uncertainty estimation methods}
+
+All three methods produce a predictive distribution $\bar p(y\mid x)$ per input and
+decompose its predictive entropy $H[\bar p]$ into an epistemic and an aleatoric
+component.
+
+\paragraph{Softmax baseline.} A single forward pass with dropout disabled. The
+uncertainty score is simply the predictive entropy $H[\bar p]$ of the softmax output;
+with only one sample there is no epistemic/aleatoric decomposition, so we report all
+of $H[\bar p]$ as the (aleatoric) uncertainty.
+
+\paragraph{MC Dropout.} Dropout is kept active at test time (\texttt{enable\_mc\_dropout()}
+sets only the \texttt{Dropout} modules to train mode, leaving all other layers in
+eval mode) and $T=30$ stochastic forward passes are drawn per input. Writing $p_t$ for
+the softmax output of pass $t$ and $\bar p = \frac1T\sum_t p_t$:
+\begin{align}
+  \text{total uncertainty} &= H[\bar p] \quad\text{(predictive entropy of the mean)}\\
+  \text{epistemic uncertainty} &= H[\bar p] - \tfrac1T\sum_t H[p_t] \quad\text{(mutual information)}\\
+  \text{aleatoric uncertainty} &= \tfrac1T\sum_t H[p_t] \quad\text{(mean entropy)}
+\end{align}
+
+\paragraph{Deep Ensembles.} $M=5$ networks are trained independently with different
+random seeds (both weight initialization and data shuffling order differ across
+members). Their softmax outputs are averaged and decomposed with the same
+entropy/mutual-information formulas as MC Dropout, with $T$ replaced by $M$. Member 0
+of the ensemble is reused as the single model for the softmax baseline and MC Dropout,
+so all three methods are directly comparable at equal training cost per model.
+
+\subsection{Rejection rule}
+
+Predictions are ranked by their total uncertainty and a threshold is chosen: inputs
+with uncertainty above the threshold are rejected (deferred to a human operator), and
+the rest are retained. We report two views of this trade-off: (i) an
+accuracy--rejection curve that sweeps the rejected fraction from 0\% to 50\% directly
+on the test set, and (ii) a threshold tuned on the held-out validation split to reach
+a target retained accuracy (95\%), then applied unseen to the test set to measure
+achieved coverage -- the fraction of predictions the system would autonomously act on.
+
+\subsection{Evaluation metrics}
+
+We measure: (i) classification accuracy; (ii) calibration via Expected Calibration
+Error (ECE, 15 bins) and reliability diagrams; (iii) the accuracy--rejection curve and
+validation-tuned coverage at a target accuracy; and (iv) out-of-distribution detection,
+using the uncertainty score to separate in-distribution (GTSRB) test images from
+out-of-distribution (SVHN) images via AUROC and AUPR.
+
+\section{Experiments and Data}
+
+\subsection{Datasets}
+
+\textbf{GTSRB} (German Traffic Sign Recognition Benchmark) is used as the
+in-distribution AV perception task: 43 classes of real photographed traffic signs.
+All images are resized to $32\times32$ and normalized to $[-1,1]$ per channel. The
+official training split (26{,}640 images) is further divided into an 85/15
+train/validation split (22{,}644 / 3{,}996 images, fixed seed 42) --- the validation
+split is used both to monitor training (best-epoch checkpoint selection) and to tune
+the rejection threshold. The official GTSRB test split (12{,}630 images) is held out
+for all reported test metrics.
+
+\textbf{SVHN} (Street View House Numbers) test split (26{,}032 images) is used as the
+out-of-distribution set: digit crops from house-number photographs, resized and
+normalized identically to GTSRB but never seen during training and semantically
+unrelated to traffic-sign recognition.
+
+\textbf{Corruptions.} To probe aleatoric uncertainty under sensor degradation, we
+apply three corruption types --- additive Gaussian noise, Gaussian blur, and random
+square occlusion --- each at five increasing severities, to a fixed, randomly sampled
+1{,}500-image subset of the GTSRB test set (subsampled, rather than the full 12{,}630
+images, so that the $3\times5$ severity sweep with $T=30$ MC-Dropout passes each stays
+within the CPU time budget described below).
+
+\subsection{Training}
+
+Five \texttt{SmallCNN} models are trained independently (seeds 42--46) for 15 epochs
+each with Adam ($\text{lr}=10^{-3}$, batch size 128), selecting the epoch with the
+best validation accuracy as the checkpoint for that member. All five members reached
+$\geq$99.1\% validation accuracy (member~0: 99.57\%), confirming the architecture fits
+GTSRB comfortably within the epoch budget.
+
+\subsection{Reproducibility and runtime}
+
+All random seeds (Python, NumPy, PyTorch, the train/validation split, and the
+per-model initialization/data order) are fixed. The full pipeline --- training all 5
+ensemble members, evaluating all three uncertainty methods on the GTSRB test,
+validation and SVHN-OOD sets, and running the 15-way corruption sweep --- completes
+in 47.4 minutes on an 8-core CPU (no GPU), using DataLoader worker processes to
+parallelize the image decode/resize pipeline, which is the dominant cost on
+commodity hardware for a model this small.
+
+\section{Results}
+
+\subsection{Dataset and corruption samples}
+
+Figure~\ref{fig:samples} shows representative in-distribution (GTSRB), OOD (SVHN),
+and corrupted samples.
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=0.95\textwidth]{01_dataset_samples.png}
+  \caption{Top: in-distribution GTSRB test images. Middle: out-of-distribution SVHN
+  test images. Bottom: the same GTSRB image, clean and under each corruption type at
+  severity 3.}
+  \label{fig:samples}
+\end{figure}
+
+\subsection{Accuracy, calibration and OOD detection}
+
+Table~\ref{tab:summary} reports the headline metrics for all three methods on the
+clean GTSRB test set (and SVHN for OOD detection). Deep Ensembles achieve the highest
+accuracy (93.2\%) and the best OOD separation (AUROC 0.948), while MC Dropout attains
+the lowest calibration error (ECE 0.012) at one-fifth of the ensemble's training cost.
+The uncalibrated softmax baseline is both the least accurate and the worst calibrated
+of the three, confirming the overconfidence problem motivating this project.
+
+\begin{table}[htbp]
+\centering
+\caption{Summary metrics on the GTSRB test set (12{,}630 images) and SVHN OOD set
+(26{,}032 images). Coverage@95\% is the fraction of test predictions retained when a
+rejection threshold tuned on the validation set to reach 95\% retained accuracy is
+applied, unseen, to the test set.}
+\label{tab:summary}
+\begin{tabular}{lccccc}
+\toprule
+Method & Accuracy & ECE & OOD AUROC & OOD AUPR & Coverage@95\% \\
+\midrule
+Softmax baseline & 0.9022 & 0.0506 & 0.8953 & 0.9318 & 0.9958 \\
+MC Dropout ($T{=}30$) & 0.9025 & 0.0120 & 0.9218 & 0.9476 & 0.9968 \\
+Deep Ensemble ($M{=}5$) & \textbf{0.9318} & 0.0179 & \textbf{0.9481} & \textbf{0.9662} & 0.9795 \\
+\bottomrule
+\end{tabular}
+\end{table}
+
+Figure~\ref{fig:reliability} shows reliability diagrams for all three methods: the
+softmax baseline is visibly and consistently underconfident-then-overconfident
+relative to the diagonal, while MC Dropout and Deep Ensembles track the diagonal far
+more closely, matching their lower ECE values in Table~\ref{tab:summary}.
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=\textwidth]{02_reliability_diagrams.png}
+  \caption{Reliability diagrams (15 bins) for the three methods on the GTSRB test set.
+  The dashed line is perfect calibration.}
+  \label{fig:reliability}
+\end{figure}
+
+\subsection{Accuracy--rejection trade-off}
+
+Figure~\ref{fig:rejection} shows the accuracy--rejection curves. All three methods
+support an effective rejection rule: retained accuracy rises from $\sim$90--93\% at
+0\% rejection to above 98\% once the 20\% most uncertain predictions are rejected, and
+above 99.5\% at 40\% rejection. Deep Ensembles dominate the curve at every rejection
+fraction, reflecting their higher base accuracy.
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=0.75\textwidth]{03_accuracy_rejection_curves.png}
+  \caption{Accuracy--rejection curves: retained accuracy as the rejected fraction (by
+  ascending uncertainty) is swept from 0 to 0.5.}
+  \label{fig:rejection}
+\end{figure}
+
+\subsection{Out-of-distribution detection}
+
+Figure~\ref{fig:ood} shows the uncertainty-score histograms for GTSRB test (ID) versus
+SVHN (OOD). The softmax baseline shows the weakest separation --- the majority of both
+ID and OOD softmax outputs are near-zero entropy, since a single deterministic
+forward pass on an OOD input can still be confidently (and wrongly) classified. MC
+Dropout and Deep Ensembles show markedly better separation: their multi-pass
+averaging pulls OOD uncertainty into a distinct, higher mode while leaving ID
+uncertainty concentrated near zero, consistent with their higher AUROC/AUPR in
+Table~\ref{tab:summary}.
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=\textwidth]{04_ood_histograms.png}
+  \caption{Uncertainty-score distributions on in-distribution GTSRB test images versus
+  out-of-distribution SVHN images, for each method.}
+  \label{fig:ood}
+\end{figure}
+
+Figure~\ref{fig:bar} summarizes accuracy, ECE and OOD-AUROC side by side across the
+three methods, visualizing the same trade-off tabulated in Table~\ref{tab:summary}: no
+single method dominates the uncalibrated baseline on every axis simultaneously except
+Deep Ensembles, though at $5\times$ the training and $\sim5\times$ the inference cost
+of the softmax baseline.
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=0.7\textwidth]{05_grouped_bar.png}
+  \caption{Accuracy, ECE and OOD-AUROC across the three methods (ECE is better when
+  lower; the other two are better when higher).}
+  \label{fig:bar}
+\end{figure}
+
+\subsection{Aleatoric uncertainty under corruption}
+
+Figure~\ref{fig:corruption} shows accuracy and MC-Dropout aleatoric uncertainty as a
+function of corruption severity (1--5), for each of the three corruption types, on a
+fixed 1{,}500-image test subset. For all three corruption types, accuracy decreases
+and aleatoric uncertainty increases monotonically with severity, confirming that the
+aleatoric component of MC Dropout's uncertainty decomposition tracks genuine,
+irreducible input degradation rather than model uncertainty. Occlusion is by far the
+most damaging corruption at high severity (7.4\% accuracy at severity 5, versus
+50--53\% for Gaussian noise and blur at the same severity), consistent with Yang et
+al.\ (2023)'s finding that occlusion is a dominant driver of perception uncertainty in
+real driving scenes.
+
+\begin{figure}[htbp]
+  \centering
+  \includegraphics[width=\textwidth]{06_corruption_severity.png}
+  \caption{Accuracy (left) and mean MC-Dropout aleatoric uncertainty (right) versus
+  corruption severity, for Gaussian noise, blur, and occlusion.}
+  \label{fig:corruption}
+\end{figure}
+
+\section{Conclusions}
+
+We built and evaluated a complete uncertainty-estimation pipeline for a real,
+safety-critical AV perception task (GTSRB traffic-sign classification), comparing a
+softmax baseline, MC Dropout, and Deep Ensembles under identical training and
+evaluation conditions.
+
+\textbf{MC Dropout vs.\ Deep Ensembles trade-off.} Deep Ensembles gave the best
+accuracy and OOD detection, at $5\times$ the training cost (five independently trained
+models rather than one) and roughly $5\times$ the inference cost per prediction ($M=5$
+forward passes versus $T=30$ for MC Dropout, though MC Dropout's larger $T$ makes its
+absolute per-prediction inference cost the highest of the three in our configuration).
+MC Dropout gave the best calibration (lowest ECE) using only a single trained model,
+making it an attractive practical baseline when training compute for an ensemble is
+unavailable. In safety-critical deployment, where OOD detection quality is arguably
+the more important axis (recognising scenes outside the operational design domain),
+Deep Ensembles' AUROC advantage (0.948 vs.\ 0.922) would favour ensembling despite the
+extra training cost.
+
+\textbf{Rejection is effective.} All three methods support a practical
+accuracy--rejection rule: deferring the 20\% most uncertain predictions to a human
+operator raises retained accuracy above 98\% for every method, directly supporting
+the "machine learning with rejection" paradigm motivating this project.
+
+\textbf{Limitations.} (i) GTSRB classification is a simplification of full AV
+perception (no localization, depth, or multi-object reasoning); a segmentation or
+detection task would test uncertainty estimation under a richer output space. (ii)
+The aleatoric-uncertainty experiment uses a 1{,}500-image subset of the test set,
+rather than the full 12{,}630 images, to keep the $3\times5\times T$ corruption sweep
+within the project's CPU time budget; the severity trends are consistent across
+corruption types and are unlikely to change with the full test set, but absolute
+uncertainty values may shift slightly. (iii) Training was run on CPU only; a GPU would
+allow larger ensembles, more MC-Dropout samples, and a full-resolution or
+multi-dataset extension within the same wall-clock budget.
+
+\textbf{Future work.} Temperature scaling (post-hoc calibration on the validation
+split) could further reduce ECE without affecting accuracy or ranking-based metrics
+(AUROC, rejection curves). Extending the OOD experiment to a second, harder OOD set
+(e.g.\ a different traffic-sign benchmark from another country, which is
+semantically closer to GTSRB than SVHN) would stress-test whether the uncertainty
+methods detect subtle distribution shift as well as they detect the gross shift to
+house-number images. Finally, combining MC Dropout and Deep Ensembles (an ensemble of
+dropout-enabled models) is a natural next step to probe whether their uncertainty
+estimates are complementary.
+
+\begin{thebibliography}{5}
+
+\bibitem{araujo2024}
+Araujo, B., Teixeira, J.\,F., Fonseca, J., Cerqueira, R., et al.\ (2024).
+\textit{The Road to Safety: A Review of Uncertainty and Applications to Autonomous
+Driving Perception.} Entropy, 26(8), 634.
+
+\bibitem{gal2016}
+Gal, Y., \& Ghahramani, Z.\ (2016).
+\textit{Dropout as a Bayesian Approximation: Representing Model Uncertainty in Deep
+Learning.} Proceedings of the 33rd International Conference on Machine Learning
+(ICML).
+
+\bibitem{lakshminarayanan2017}
+Lakshminarayanan, B., Pritzel, A., \& Blundell, C.\ (2017).
+\textit{Simple and Scalable Predictive Uncertainty Estimation using Deep Ensembles.}
+Advances in Neural Information Processing Systems (NeurIPS) 30.
+
+\bibitem{yang2023}
+Yang, M., Jiang, K., Wen, J., Peng, L., et al.\ (2023).
+\textit{Real-Time Evaluation of Perception Uncertainty and Validity Verification of
+Autonomous Driving.} Sensors, 23(5), 2867.
+
+\bibitem{franchi2022}
+Franchi, G., Yu, X., Bursuc, A., Aldea, E., et al.\ (2022).
+\textit{Latent Discriminant Deterministic Uncertainty.} European Conference on
+Computer Vision (ECCV).
+
+\end{thebibliography}
+
+\end{document}
