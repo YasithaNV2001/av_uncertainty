@@ -1,0 +1,8 @@
+torch
+torchvision
+numpy
+scipy
+scikit-learn
+matplotlib
+tqdm
+pip-system-certs; platform_system == "Windows"
